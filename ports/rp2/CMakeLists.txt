@@ -646,6 +646,17 @@ if (THUMBYONE_SLOT_MODE)
                  THUMBYONE_WITH_${_f}=${THUMBYONE_WITH_${_f}})
         endif()
     endforeach()
+    # Display panel selection (and its optional bring-up tuning), forwarded
+    # for the same reason as the layout flags: the slot's LCD driver and the
+    # lobby's must agree on the controller init, or the screen works in the
+    # lobby and breaks the moment a game launches. Absent vars fall back to
+    # thumbyone_panel.h's stock-GC9107 defaults.
+    foreach(_p ST7735S COL_OFFSET ROW_OFFSET MADCTL INVERT SPI_HZ)
+        if (DEFINED THUMBYONE_PANEL_${_p})
+            list(APPEND _thumbyone_layout_defs
+                 THUMBYONE_PANEL_${_p}=${THUMBYONE_PANEL_${_p}})
+        endif()
+    endforeach()
     target_compile_definitions(${MICROPY_TARGET} PRIVATE
         THUMBYONE_SLOT_MODE=1
         ${_thumbyone_layout_defs}
