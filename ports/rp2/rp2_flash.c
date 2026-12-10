@@ -97,6 +97,54 @@ bi_decl(bi_block_device(
 /* Single-slot scratch: the critical flash section locks out core 1,
  * so core 0 has exclusive access while this is live. */
 static uint32_t s_saved_atrans[4];
+
+/* Physical -> virtual translation for XIP READS of the shared FAT.
+ *
+ * In a chained slot, ATRANS[0] maps virtual 0..4 MB to the SLOT'S OWN
+ * base (not identity), while thumbyone_handoff sets ATRANS[1..3] to
+ * identity-map physical 4..16 MB. So the obvious "XIP_BASE + phys"
+ * only lands on the right bytes when phys >= 4 MB; below that the CPU
+ * reads slot_base + phys instead.
+ *
+ * Every shipped preset happens to place the FAT above 4 MB, so this
+ * was correct by luck rather than construction. A trimmed build (e.g.
+ * P8 + MPY only) drops the FAT to ~2 MB, and MicroPython then read the
+ * filesystem at slot_base + FAT_OFFSET — garbage — so mounting the FS
+ * from Python crashed the slot even though the lobby and the slot
+ * picker (which use the ATRANS-aware thumbyone_disk.c) mounted fine.
+ *
+ * Mirrors thumbyone_fat_xip_addr() in ThumbyOne/common/fs/thumbyone_disk.c
+ * and SCRATCH_XIP_PTR in engine_resource_manager.c. The slot base is
+ * read back from ATRANS[0] rather than a compile-time constant so this
+ * stays correct regardless of which partition the image was chained
+ * into. WRITES are unaffected: flash_range_erase / flash_range_program
+ * take physical offsets directly.
+ *
+ * Gated on the storage base so this costs nothing where it isn't
+ * needed: when the FAT starts at or above 4 MB (every preset shipped
+ * so far) the whole region is reachable absolutely, and the plain
+ * form below compiles to exactly the code it always did. Only a
+ * trimmed layout pays for the runtime translation. */
+#if MICROPY_HW_FLASH_STORAGE_BASE < 0x400000u
+#define THUMBYONE_XIP_READ_NEEDS_ATRANS 1
+static inline const void *thumbyone_slot_xip_read_ptr(uint32_t phys) {
+    if (phys >= 0x400000u) {
+        /* ATRANS[1..3] identity-map 4..16 MB. */
+        return (const void *)(XIP_BASE + phys);
+    }
+    /* Below 4 MB only ATRANS[0] — the slot's own window — can reach it. */
+    uint32_t slot_phys_base = (qmi_hw->atrans[0] & 0xFFFu) * 4096u;
+    return (const void *)(XIP_BASE + (phys - slot_phys_base));
+}
+#endif
+#endif
+
+#ifndef THUMBYONE_XIP_READ_NEEDS_ATRANS
+/* Standalone firmware, or a slot whose FAT sits above 4 MB: XIP
+ * reads are identity-mapped. Unchanged from the original code. */
+static inline const void *thumbyone_slot_xip_read_ptr(uint32_t phys) {
+    return (const void *)(XIP_BASE + phys);
+}
 #endif
 
 // Flash erase and write must run with interrupts disabled and the other core suspended,
@@ -185,7 +233,7 @@ static mp_obj_t rp2_flash_readblocks(size_t n_args, const mp_obj_t *args) {
     if (n_args == 4) {
         offset += mp_obj_get_int(args[3]);
     }
-    memcpy(bufinfo.buf, (void *)(XIP_BASE + self->flash_base + offset), bufinfo.len);
+    memcpy(bufinfo.buf, thumbyone_slot_xip_read_ptr(self->flash_base + offset), bufinfo.len);
     // mp_event_handle_nowait() is called here to avoid a fail in registering
     // USB at boot time, if the board is busy loading files or scanning the file
     // system. mp_event_handle_nowait() will call the TinyUSB task if needed.
@@ -214,7 +262,7 @@ static void rmw_one_block(uint32_t flash_block_addr,
          * because we are the only writer (critical section gates
          * concurrent core-1 flash access). */
         memcpy(s_rmw_buf,
-               (const void *)(XIP_BASE + flash_block_addr),
+               thumbyone_slot_xip_read_ptr(flash_block_addr),
                FLASH_ERASE_BLOCK);
         memcpy(s_rmw_buf + offset_in_block, src, len);
         src = s_rmw_buf;
